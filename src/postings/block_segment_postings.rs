@@ -4,7 +4,7 @@ use common::VInt;
 
 use crate::directory::{FileSlice, OwnedBytes};
 use crate::fieldnorm::FieldNormReader;
-use crate::postings::compression::{BlockDecoder, VIntDecoder, COMPRESSION_BLOCK_SIZE};
+use crate::postings::compression::{BlockDecoder, COMPRESSION_BLOCK_SIZE, VIntDecoder};
 use crate::postings::{BlockInfo, FreqReadingOption, SkipReader};
 use crate::query::Bm25Weight;
 use crate::schema::IndexRecordOption;
@@ -441,6 +441,23 @@ impl BlockSegmentPostings {
     pub(crate) fn skip_reader(&self) -> &SkipReader {
         &self.skip_reader
     }
+
+    /// Bounds the term frequencies of the current block from its skip
+    /// entry, without loading the block: frequencies are stored minus one in
+    /// `tf_num_bits` bits, so none exceeds `2^tf_num_bits`. `None` for the
+    /// last, VInt-encoded block, which has no skip entry, and when
+    /// frequencies are not read.
+    pub(crate) fn block_max_term_freq(&self) -> Option<u32> {
+        if self.freq_reading_option != FreqReadingOption::ReadFreq {
+            return None;
+        }
+        match self.skip_reader.block_info() {
+            BlockInfo::BitPacked { tf_num_bits, .. } => {
+                Some(1u32.checked_shl(u32::from(tf_num_bits)).unwrap_or(u32::MAX))
+            }
+            BlockInfo::VInt { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -448,13 +465,13 @@ mod tests {
     use common::HasLen;
 
     use super::BlockSegmentPostings;
+    use crate::DocId;
     use crate::docset::{DocSet, TERMINATED};
     use crate::index::Index;
+    use crate::postings::SegmentPostings;
     use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
     use crate::postings::postings::Postings;
-    use crate::postings::SegmentPostings;
-    use crate::schema::{IndexRecordOption, Schema, Term, INDEXED};
-    use crate::DocId;
+    use crate::schema::{INDEXED, IndexRecordOption, Schema, Term};
 
     #[test]
     fn test_empty_segment_postings() {
