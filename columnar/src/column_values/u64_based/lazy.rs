@@ -5,20 +5,21 @@
 //! For files on a remote store ([`common::file_slice::FileHandle::reads_by_range`]),
 //! where opening a column read all of it: ranking a page of hits from a few
 //! values of a timestamp column fetched the whole column of every segment.
-//! The codecs are the eager ones; each read fetches the packed bytes of the
-//! rows it covers (from a row that starts on a byte, a multiple of 8) and
-//! decodes them with the same unpacker. A failed fetch panics: column reads
-//! cannot return an error.
+//! The codecs are the eager ones; the packed bytes are fetched in chunks of
+//! [`CHUNK`] bytes, kept by the column once fetched (so a scan decodes from
+//! memory, as the eager reader does, and holds at most what it holds), and
+//! decoded with the same unpacker from a row that starts on a byte (a
+//! multiple of 8). A failed fetch panics: column reads cannot return an error.
 
 use std::io;
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use common::file_slice::FileSlice;
 use common::{BinarySerializable, HasLen, OwnedBytes};
 use tantivy_bitpacker::BitUnpacker;
 
-use super::blockwise_linear::{BLOCK_SIZE, Block, compute_num_blocks};
+use super::blockwise_linear::{compute_num_blocks, Block, BLOCK_SIZE};
 use super::linear::LinearParams;
 use super::{CodecType, ColumnStats};
 use crate::column_values::monotonic_map_column;
@@ -33,28 +34,66 @@ const SCAN_ROWS: u32 = 4096;
 /// Enough for any codec header (four VInts, a line, a bit width).
 const HEADER_PREFIX: usize = 128;
 
-fn read(data: &FileSlice, range: Range<usize>) -> OwnedBytes {
-    data.read_bytes_slice(range)
-        .unwrap_or_else(|e| panic!("reading column values by range: {e}"))
+/// Bytes fetched at once.
+const CHUNK: usize = 64 * 1024;
+
+/// Bytes a chunk holds past its end: eight rows starting in it (at most 8
+/// bytes) and the word the unpacker reads past the last (8 bytes).
+const SLACK: usize = 24;
+
+/// The packed bytes of a column, fetched a chunk at a time and kept.
+struct Chunks {
+    data: FileSlice,
+    cells: Box<[OnceLock<OwnedBytes>]>,
 }
 
-/// The raw packed values of rows `start..start + out.len()` of `data`.
-fn unpack(data: &FileSlice, unpacker: BitUnpacker, start: u32, out: &mut [u64]) {
-    let num_bits = unpacker.bit_width() as u64;
-    if num_bits == 0 || out.is_empty() {
-        out.fill(0);
-        return;
+impl Chunks {
+    fn new(data: FileSlice) -> Self {
+        let cells = (0..data.len().div_ceil(CHUNK))
+            .map(|_| OnceLock::new())
+            .collect();
+        Chunks { data, cells }
     }
-    let base = start & !7;
-    let from = (u64::from(base) * num_bits / 8) as usize;
-    let end_row = u64::from(start) + out.len() as u64;
-    // The unpacker reads whole words past the last value where it can.
-    let to = ((end_row * num_bits).div_ceil(8) as usize + 16).min(data.len());
-    let bytes = read(data, from..to);
-    if out.len() == 1 {
-        out[0] = unpacker.get(start - base, &bytes);
-    } else {
-        unpacker.get_range(start - base, &bytes, out);
+
+    /// Chunk `i`: bytes `i * CHUNK..` up to [`SLACK`] past its end.
+    fn chunk(&self, i: usize) -> &[u8] {
+        self.cells[i].get_or_init(|| {
+            let start = i * CHUNK;
+            let end = (start + CHUNK + SLACK).min(self.data.len());
+            self.data
+                .read_bytes_slice(start..end)
+                .unwrap_or_else(|e| panic!("reading column values by range: {e}"))
+        })
+    }
+
+    /// The raw packed values of rows `start..start + out.len()` of a run of
+    /// rows packed from byte `offset`.
+    fn unpack(&self, offset: usize, unpacker: BitUnpacker, start: u32, out: &mut [u64]) {
+        let num_bits = unpacker.bit_width() as u64;
+        if num_bits == 0 || out.is_empty() {
+            out.fill(0);
+            return;
+        }
+        let mut done = 0usize;
+        while done < out.len() {
+            let row = start + done as u32;
+            let base = row & !7;
+            let from = offset + (u64::from(base) * num_bits / 8) as usize;
+            let i = from / CHUNK;
+            let chunk_start = i * CHUNK;
+            let chunk_end = chunk_start + CHUNK - offset;
+            // Rows that start in this chunk, at least the eight from `base`.
+            let past = ((chunk_end as u64 * 8).div_ceil(num_bits) as u32).max(base + 8);
+            let n = ((past - row) as usize).min(out.len() - done);
+            let bytes = &self.chunk(i)[from - chunk_start..];
+            let part = &mut out[done..done + n];
+            if n == 1 {
+                part[0] = unpacker.get(row - base, bytes);
+            } else {
+                unpacker.get_range(row - base, bytes, part);
+            }
+            done += n;
+        }
     }
 }
 
@@ -66,7 +105,7 @@ enum Codec {
 
 /// A column's values, read by range.
 pub(crate) struct LazyColumnValues {
-    data: FileSlice,
+    data: Chunks,
     stats: ColumnStats,
     codec: Codec,
 }
@@ -76,7 +115,7 @@ impl LazyColumnValues {
     fn decode(&self, start: u32, out: &mut [u64]) {
         match &self.codec {
             Codec::Bitpacked(unpacker) => {
-                unpack(&self.data, *unpacker, start, out);
+                self.data.unpack(0, *unpacker, start, out);
                 let (min, gcd) = (self.stats.min_value, self.stats.gcd.get());
                 if !(gcd == 1 && min == 0) {
                     for v in out.iter_mut() {
@@ -85,7 +124,7 @@ impl LazyColumnValues {
                 }
             }
             Codec::Linear(params) => {
-                unpack(&self.data, params.bit_unpacker, start, out);
+                self.data.unpack(0, params.bit_unpacker, start, out);
                 for (i, v) in out.iter_mut().enumerate() {
                     *v = params.line.eval(start + i as u32).wrapping_add(*v);
                 }
@@ -98,12 +137,9 @@ impl LazyColumnValues {
                     let block = &blocks[(row / BLOCK_SIZE) as usize];
                     let within = row % BLOCK_SIZE;
                     let n = ((BLOCK_SIZE - within) as usize).min(out.len() - done);
-                    let block_len =
-                        block.bit_unpacker.bit_width() as usize * BLOCK_SIZE as usize / 8;
-                    let block_end = (block.data_start_offset + block_len).min(self.data.len());
-                    let block_data = self.data.slice(block.data_start_offset..block_end);
                     let part = &mut out[done..done + n];
-                    unpack(&block_data, block.bit_unpacker, within, part);
+                    self.data
+                        .unpack(block.data_start_offset, block.bit_unpacker, within, part);
                     for (i, v) in part.iter_mut().enumerate() {
                         let interpolated = block.line.eval(within + i as u32);
                         *v = min + gcd.wrapping_mul(interpolated.wrapping_add(*v));
@@ -164,7 +200,11 @@ impl LazyColumnValues {
                 )
             }
         };
-        Ok(LazyColumnValues { data, stats, codec })
+        Ok(LazyColumnValues {
+            data: Chunks::new(data),
+            stats,
+            codec,
+        })
     }
 }
 

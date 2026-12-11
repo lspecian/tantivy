@@ -1109,22 +1109,24 @@ impl common::file_slice::FileHandle for RangeReadFile {
 #[test]
 fn columns_of_a_file_read_by_range() {
     use std::sync::atomic::Ordering::Relaxed;
-    const ROWS: u32 = 200_000;
+    const ROWS: u32 = 1_000_000;
+    // Scattered values: columns of many 64 KB chunks.
+    let scatter = |row: u32| u64::from(row).wrapping_mul(2_654_435_761) % 1_000_003;
     let mut writer = ColumnarWriter::default();
     for row in 0..ROWS {
-        writer.record_numerical(row, "n", (u64::from(row) * 7919) % 1_000_003);
+        writer.record_numerical(row, "n", scatter(row));
         writer.record_datetime(
             row,
             "t",
-            DateTime::from_timestamp_secs(1_758_585_600 + i64::from(row / 300)),
+            DateTime::from_timestamp_secs(1_758_585_600 + scatter(row) as i64),
         );
         writer.record_str(
             row,
             "s",
-            ["checkout", "cart", "frontend", "ad"][(row % 4) as usize],
+            &format!("service-{}", scatter(row) % 5000),
         );
         if row % 3 == 0 {
-            writer.record_numerical(row, "sometimes", i64::from(row));
+            writer.record_numerical(row, "sometimes", scatter(row) as i64);
         }
     }
     let mut buffer = Vec::new();
@@ -1177,10 +1179,8 @@ fn columns_of_a_file_read_by_range() {
             }
         }
         let read = file.read.load(Relaxed) - before;
-        assert!(
-            read * 10 < size,
-            "{name}: four rows read {read} of {size} bytes"
-        );
+        // Four chunks of 64 KB at most, and a string dictionary's blocks.
+        assert!(read * 4 < size, "{name}: four rows read {read} of {size} bytes");
     }
     // Scans agree in full.
     fn scans<T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static>(
@@ -1208,4 +1208,16 @@ fn columns_of_a_file_read_by_range() {
         (DynamicColumn::U64(a), DynamicColumn::U64(b)) => scans(&a, &b, 1_000..=500_000),
         (a, b) => panic!("n: {:?} vs {:?}", a.column_type(), b.column_type()),
     }
+    // Every row read one at a time, as an aggregation does, fetches the
+    // column about once: what was fetched is kept.
+    let handle = &lazy.read_columns("n").unwrap()[0];
+    let size = handle.num_bytes().get_bytes() as usize;
+    let DynamicColumn::I64(column) = handle.open().unwrap() else {
+        panic!("n is i64")
+    };
+    let before = file.read.load(std::sync::atomic::Ordering::Relaxed);
+    let sum: i64 = (0..ROWS).filter_map(|row| column.first(row)).sum();
+    assert!(sum > 0);
+    let read = file.read.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(read <= size + size / 100, "reading every row fetched {read} of {size} bytes");
 }
