@@ -1,5 +1,6 @@
 mod bitpacked;
 mod blockwise_linear;
+mod lazy;
 mod line;
 mod linear;
 mod stats_collector;
@@ -15,6 +16,7 @@ use crate::column_values::monotonic_mapping::{
 };
 pub use crate::column_values::u64_based::bitpacked::BitpackedCodec;
 pub use crate::column_values::u64_based::blockwise_linear::BlockwiseLinearCodec;
+pub use crate::column_values::u64_based::lazy::load_u64_based_column_values_by_range;
 pub use crate::column_values::u64_based::linear::LinearCodec;
 pub use crate::column_values::u64_based::stats_collector::StatsCollector;
 use crate::column_values::{ColumnStats, monotonic_map_column};

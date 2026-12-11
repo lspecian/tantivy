@@ -252,8 +252,32 @@ pub struct DynamicColumnHandle {
 impl DynamicColumnHandle {
     // TODO rename load
     pub fn open(&self) -> io::Result<DynamicColumn> {
+        if self.file_slice.reads_by_range() {
+            if let Some(column) = self.open_by_range()? {
+                return Ok(column);
+            }
+        }
         let column_bytes: OwnedBytes = self.file_slice.read_bytes()?;
         self.open_internal(column_bytes)
+    }
+
+    /// The column read by range (`FileHandle::reads_by_range`): its values are
+    /// fetched as they are read instead of whole when it is opened. `None`
+    /// for columns of IP addresses, opened whole.
+    fn open_by_range(&self) -> io::Result<Option<DynamicColumn>> {
+        use crate::column::{open_column_bytes_by_range, open_column_u64_by_range};
+        let slice = self.file_slice.clone();
+        let version = self.format_version;
+        Ok(Some(match self.column_type {
+            ColumnType::Bytes => open_column_bytes_by_range(slice, version)?.into(),
+            ColumnType::Str => StrColumn::wrap(open_column_bytes_by_range(slice, version)?).into(),
+            ColumnType::I64 => open_column_u64_by_range::<i64>(slice, version)?.into(),
+            ColumnType::U64 => open_column_u64_by_range::<u64>(slice, version)?.into(),
+            ColumnType::F64 => open_column_u64_by_range::<f64>(slice, version)?.into(),
+            ColumnType::Bool => open_column_u64_by_range::<bool>(slice, version)?.into(),
+            ColumnType::DateTime => open_column_u64_by_range::<DateTime>(slice, version)?.into(),
+            ColumnType::IpAddr => return Ok(None),
+        }))
     }
 
     #[doc(hidden)]
@@ -272,6 +296,25 @@ impl DynamicColumnHandle {
     /// If not, the fastfield reader will returns the u64-value associated with the original
     /// FastValue.
     pub fn open_u64_lenient(&self) -> io::Result<Option<Column<u64>>> {
+        if self.file_slice.reads_by_range() {
+            use crate::column::{open_column_bytes_by_range, open_column_u64_by_range};
+            let (slice, version) = (self.file_slice.clone(), self.format_version);
+            match self.column_type {
+                ColumnType::Str | ColumnType::Bytes => {
+                    return Ok(Some(
+                        open_column_bytes_by_range(slice, version)?.term_ord_column,
+                    ));
+                }
+                ColumnType::Bool
+                | ColumnType::I64
+                | ColumnType::U64
+                | ColumnType::F64
+                | ColumnType::DateTime => {
+                    return Ok(Some(open_column_u64_by_range::<u64>(slice, version)?));
+                }
+                ColumnType::IpAddr => {}
+            }
+        }
         let column_bytes = self.file_slice.read_bytes()?;
         match self.column_type {
             ColumnType::Str | ColumnType::Bytes => {

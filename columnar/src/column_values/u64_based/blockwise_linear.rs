@@ -11,13 +11,13 @@ use crate::column_values::u64_based::line::Line;
 use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
 use crate::column_values::{ColumnValues, VecColumn};
 
-const BLOCK_SIZE: u32 = 512u32;
+pub(super) const BLOCK_SIZE: u32 = 512u32;
 
 #[derive(Debug, Default)]
-struct Block {
-    line: Line,
-    bit_unpacker: BitUnpacker,
-    data_start_offset: usize,
+pub(super) struct Block {
+    pub(super) line: Line,
+    pub(super) bit_unpacker: BitUnpacker,
+    pub(super) data_start_offset: usize,
 }
 
 impl BinarySerializable for Block {
@@ -38,7 +38,7 @@ impl BinarySerializable for Block {
     }
 }
 
-fn compute_num_blocks(num_vals: u32) -> u32 {
+pub(super) fn compute_num_blocks(num_vals: u32) -> u32 {
     num_vals.div_ceil(BLOCK_SIZE)
 }
 

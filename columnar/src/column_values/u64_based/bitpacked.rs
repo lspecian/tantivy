@@ -114,7 +114,7 @@ impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
     }
 }
 
-fn num_bits(stats: &ColumnStats) -> u8 {
+pub(super) fn num_bits(stats: &ColumnStats) -> u8 {
     compute_num_bits(stats.amplitude() / stats.gcd)
 }
 

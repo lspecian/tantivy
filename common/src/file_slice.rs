@@ -32,6 +32,13 @@ pub trait FileHandle: 'static + Send + Sync + HasLen + fmt::Debug {
             "Async read is not supported.",
         ))
     }
+
+    /// Whether reads should take only the bytes they need: each read is a
+    /// fetch (a file on a remote store), so a fast field column is opened
+    /// to read its values where they are asked for instead of whole.
+    fn reads_by_range(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -103,7 +110,8 @@ impl FileHandle for &'static [u8] {
 }
 
 impl<B> From<B> for FileSlice
-where B: StableDeref + Deref<Target = [u8]> + 'static + Send + Sync
+where
+    B: StableDeref + Deref<Target = [u8]> + 'static + Send + Sync,
 {
     fn from(bytes: B) -> FileSlice {
         FileSlice::new(Arc::new(OwnedBytes::new(bytes)))
@@ -126,6 +134,12 @@ impl fmt::Debug for FileSlice {
 }
 
 impl FileSlice {
+    /// Whether its file should be read by range (see
+    /// [`FileHandle::reads_by_range`]).
+    pub fn reads_by_range(&self) -> bool {
+        self.data.reads_by_range()
+    }
+
     pub fn stream_file_chunks(&self) -> impl Iterator<Item = io::Result<OwnedBytes>> + '_ {
         let len = self.range.end;
         let mut start = self.range.start;

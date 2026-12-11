@@ -1077,3 +1077,135 @@ fn test_delete_decrease_cardinality() {
     assert_eq!(cols[0].column_type(), ColumnType::I64);
     assert_eq!(cols[0].open().unwrap().get_cardinality(), Cardinality::Full);
 }
+
+/// A file read by range that counts the bytes read.
+#[derive(Debug)]
+struct RangeReadFile {
+    bytes: common::OwnedBytes,
+    read: std::sync::atomic::AtomicUsize,
+}
+
+impl common::HasLen for RangeReadFile {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl common::file_slice::FileHandle for RangeReadFile {
+    fn read_bytes(&self, range: std::ops::Range<usize>) -> std::io::Result<common::OwnedBytes> {
+        self.read
+            .fetch_add(range.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(self.bytes.slice(range))
+    }
+
+    fn reads_by_range(&self) -> bool {
+        true
+    }
+}
+
+/// Columns of a file read by range are opened without reading their values,
+/// fetch only what is read, and answer as columns read whole: numbers,
+/// dates, strings and a column not every row has.
+#[test]
+fn columns_of_a_file_read_by_range() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const ROWS: u32 = 200_000;
+    let mut writer = ColumnarWriter::default();
+    for row in 0..ROWS {
+        writer.record_numerical(row, "n", (u64::from(row) * 7919) % 1_000_003);
+        writer.record_datetime(
+            row,
+            "t",
+            DateTime::from_timestamp_secs(1_758_585_600 + i64::from(row / 300)),
+        );
+        writer.record_str(
+            row,
+            "s",
+            ["checkout", "cart", "frontend", "ad"][(row % 4) as usize],
+        );
+        if row % 3 == 0 {
+            writer.record_numerical(row, "sometimes", i64::from(row));
+        }
+    }
+    let mut buffer = Vec::new();
+    writer.serialize(ROWS, None, &mut buffer).unwrap();
+    let eager = ColumnarReader::open(buffer.clone()).unwrap();
+    let file = std::sync::Arc::new(RangeReadFile {
+        bytes: common::OwnedBytes::new(buffer),
+        read: Default::default(),
+    });
+    let lazy = ColumnarReader::open(common::file_slice::FileSlice::new(file.clone())).unwrap();
+    for name in ["n", "t", "s", "sometimes"] {
+        let whole = eager.read_columns(name).unwrap()[0].open().unwrap();
+        let handle = &lazy.read_columns(name).unwrap()[0];
+        let before = file.read.load(Relaxed);
+        let by_range = handle.open().unwrap();
+        let opened = file.read.load(Relaxed) - before;
+        let size = handle.num_bytes().get_bytes() as usize;
+        // A blockwise column reads its table of blocks (a few bytes per 512
+        // rows); a column not every row has reads its index of rows (at most
+        // about a bit per row), which is all it holds here besides values.
+        if name != "sometimes" {
+            assert!(
+                opened * 5 < size,
+                "{name}: opening read {opened} of {size} bytes"
+            );
+        }
+        let before = file.read.load(Relaxed);
+        for row in [0, 1, ROWS / 2, ROWS - 1] {
+            match (&whole, &by_range) {
+                (DynamicColumn::U64(a), DynamicColumn::U64(b)) => {
+                    assert_eq!(a.first(row), b.first(row), "{name} {row}")
+                }
+                (DynamicColumn::I64(a), DynamicColumn::I64(b)) => {
+                    assert_eq!(a.first(row), b.first(row), "{name} {row}")
+                }
+                (DynamicColumn::DateTime(a), DynamicColumn::DateTime(b)) => {
+                    assert_eq!(a.first(row), b.first(row), "{name} {row}")
+                }
+                (DynamicColumn::Str(a), DynamicColumn::Str(b)) => {
+                    let (mut x, mut y) = (String::new(), String::new());
+                    let ord = |c: &crate::StrColumn| c.term_ords(row).next();
+                    assert_eq!(ord(a), ord(b), "{name} {row}");
+                    if let Some(o) = ord(a) {
+                        a.ord_to_str(o, &mut x).unwrap();
+                        b.ord_to_str(o, &mut y).unwrap();
+                        assert_eq!(x, y);
+                    }
+                }
+                (a, b) => panic!("{name}: {:?} vs {:?}", a.column_type(), b.column_type()),
+            }
+        }
+        let read = file.read.load(Relaxed) - before;
+        assert!(
+            read * 10 < size,
+            "{name}: four rows read {read} of {size} bytes"
+        );
+    }
+    // Scans agree in full.
+    fn scans<T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static>(
+        a: &Column<T>,
+        b: &Column<T>,
+        range: std::ops::RangeInclusive<T>,
+    ) {
+        assert_eq!(
+            a.values.iter().collect::<Vec<_>>(),
+            b.values.iter().collect::<Vec<_>>()
+        );
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        a.values
+            .get_row_ids_for_value_range(range.clone(), 0..a.values.num_vals(), &mut x);
+        b.values
+            .get_row_ids_for_value_range(range, 0..b.values.num_vals(), &mut y);
+        assert_eq!(x, y);
+        assert!(!x.is_empty());
+    }
+    match (
+        eager.read_columns("n").unwrap()[0].open().unwrap(),
+        lazy.read_columns("n").unwrap()[0].open().unwrap(),
+    ) {
+        (DynamicColumn::I64(a), DynamicColumn::I64(b)) => scans(&a, &b, 1_000..=500_000),
+        (DynamicColumn::U64(a), DynamicColumn::U64(b)) => scans(&a, &b, 1_000..=500_000),
+        (a, b) => panic!("n: {:?} vs {:?}", a.column_type(), b.column_type()),
+    }
+}

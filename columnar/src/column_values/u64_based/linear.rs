@@ -50,9 +50,9 @@ impl ColumnValues for LinearReader {
 pub struct LinearCodec;
 
 #[derive(Debug, Clone)]
-struct LinearParams {
-    line: Line,
-    bit_unpacker: BitUnpacker,
+pub(super) struct LinearParams {
+    pub(super) line: Line,
+    pub(super) bit_unpacker: BitUnpacker,
 }
 
 impl BinarySerializable for LinearParams {
