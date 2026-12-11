@@ -41,6 +41,8 @@ use std::ops::Range;
 use merge::ValueMerger;
 
 mod block_match_automaton;
+mod block_cache;
+pub use block_cache::{block_cache_used_bytes, set_block_cache_bytes};
 mod delta;
 mod dictionary;
 pub mod merge;
@@ -85,7 +87,7 @@ pub struct SSTableDataCorruption;
 /// SSTable makes it possible to read and write
 /// sstables with typed values.
 pub trait SSTable: Sized {
-    type Value: Clone;
+    type Value: Clone + Send + Sync + 'static;
     type ValueReader: ValueReader<Value = Self::Value>;
     type ValueWriter: ValueWriter<Value = Self::Value>;
 
