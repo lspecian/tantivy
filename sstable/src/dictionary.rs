@@ -172,35 +172,49 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
     }
 
     /// The block at `block_addr` decoded, from the block cache or read and
-    /// kept there. Only while the cache is on ([`block_cache::enabled`]).
+    /// kept there; `None` (read it as without a cache) while the cache is off
+    /// or on a block's first use: a block read once is cheaper to decode only
+    /// up to its key, so only a block used again is decoded whole and kept.
     fn decoded_block(
         &self,
-        block_addr: BlockAddr,
-    ) -> io::Result<Arc<DecodedBlock<TSSTable::Value>>> {
+        block_addr: &BlockAddr,
+    ) -> io::Result<Option<Arc<DecodedBlock<TSSTable::Value>>>> {
+        if !block_cache::enabled() {
+            return Ok(None);
+        }
         let start = block_addr.byte_range.start;
         if let Some(block) = block_cache::get(self.id, start) {
-            return Ok(block);
+            return Ok(Some(block));
+        }
+        if !block_cache::used_before(self.id, start) {
+            return Ok(None);
         }
         let block = Arc::new(Self::decode_block(
-            self.sstable_delta_reader_block(block_addr)?,
+            self.sstable_delta_reader_block(block_addr.clone())?,
         )?);
         block_cache::insert(self.id, start, block.clone());
-        Ok(block)
+        Ok(Some(block))
     }
 
     async fn decoded_block_async(
         &self,
-        block_addr: BlockAddr,
-    ) -> io::Result<Arc<DecodedBlock<TSSTable::Value>>> {
+        block_addr: &BlockAddr,
+    ) -> io::Result<Option<Arc<DecodedBlock<TSSTable::Value>>>> {
+        if !block_cache::enabled() {
+            return Ok(None);
+        }
         let start = block_addr.byte_range.start;
         if let Some(block) = block_cache::get(self.id, start) {
-            return Ok(block);
+            return Ok(Some(block));
+        }
+        if !block_cache::used_before(self.id, start) {
+            return Ok(None);
         }
         let block = Arc::new(Self::decode_block(
-            self.sstable_delta_reader_block_async(block_addr).await?,
+            self.sstable_delta_reader_block_async(block_addr.clone()).await?,
         )?);
         block_cache::insert(self.id, start, block.clone());
-        Ok(block)
+        Ok(Some(block))
     }
 
     fn decode_block(
@@ -433,8 +447,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         };
 
         let first_ordinal = block_addr.first_ordinal;
-        if block_cache::enabled() {
-            let block = self.decoded_block(block_addr)?;
+        if let Some(block) = self.decoded_block(&block_addr)? {
             return Ok(block.find(key_bytes).ok().map(|i| i as u64 + first_ordinal));
         }
         let mut sstable_delta_reader = self.sstable_delta_reader_block(block_addr)?;
@@ -453,8 +466,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         };
 
         let first_ordinal = block_addr.first_ordinal;
-        if block_cache::enabled() {
-            let block = self.decoded_block(block_addr)?;
+        if let Some(block) = self.decoded_block(&block_addr)? {
             return Ok(match block.find(key_bytes) {
                 Ok(i) => TermOrdHit::Exact(i as u64 + first_ordinal),
                 Err(i) => TermOrdHit::Next(i as u64 + first_ordinal),
@@ -519,8 +531,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         let first_ordinal = block_addr.first_ordinal;
 
         // then search inside that block only
-        if block_cache::enabled() {
-            let block = self.decoded_block(block_addr)?;
+        if let Some(block) = self.decoded_block(&block_addr)? {
             let i = (ord - first_ordinal) as usize;
             if i >= block.len() {
                 return Ok(false);
@@ -618,8 +629,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         let first_ordinal = block_addr.first_ordinal;
 
         // then search inside that block only
-        if block_cache::enabled() {
-            let block = self.decoded_block(block_addr)?;
+        if let Some(block) = self.decoded_block(&block_addr)? {
             let i = (term_ord - first_ordinal) as usize;
             return Ok((i < block.len()).then(|| block.value(i).clone()));
         }
@@ -635,8 +645,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
     /// Lookups the value corresponding to the key.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TSSTable::Value>> {
         if let Some(block_addr) = self.sstable_index.get_block_with_key(key.as_ref()) {
-            if block_cache::enabled() {
-                let block = self.decoded_block(block_addr)?;
+            if let Some(block) = self.decoded_block(&block_addr)? {
                 return Ok(block.find(key.as_ref()).ok().map(|i| block.value(i).clone()));
             }
             let sstable_reader = self.sstable_delta_reader_block(block_addr)?;
@@ -648,8 +657,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
     /// Lookups the value corresponding to the key.
     pub async fn get_async<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TSSTable::Value>> {
         if let Some(block_addr) = self.sstable_index.get_block_with_key(key.as_ref()) {
-            if block_cache::enabled() {
-                let block = self.decoded_block_async(block_addr).await?;
+            if let Some(block) = self.decoded_block_async(&block_addr).await? {
                 return Ok(block.find(key.as_ref()).ok().map(|i| block.value(i).clone()));
             }
             let sstable_reader = self.sstable_delta_reader_block_async(block_addr).await?;

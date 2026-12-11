@@ -3,11 +3,13 @@
 //! A lookup reads its key's block, decompresses it and decodes every key and
 //! value up to its own. With a budget set ([`set_block_cache_bytes`]), the
 //! decoded block is kept (keys in full, values) and later lookups in it
-//! binary-search its keys instead. One budget for every dictionary of the
-//! process; the least recently used blocks go first. Off (0) by default.
+//! binary-search its keys instead. A block is kept on its second use: one
+//! read once is cheaper decoded only up to its key. One budget for every
+//! dictionary of the process; the least recently used blocks go first. Off
+//! (0) by default.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -90,6 +92,7 @@ pub fn set_block_cache_bytes(bytes: usize) {
             USED.fetch_sub(shard.bytes, Ordering::Relaxed);
             shard.bytes = 0;
             shard.map.clear();
+            shard.used.clear();
         }
     }
 }
@@ -118,6 +121,25 @@ struct Shard {
     map: HashMap<(u64, usize), Entry>,
     bytes: usize,
     tick: u64,
+    /// Blocks looked up once and not kept ([`used_before`]).
+    used: HashSet<(u64, usize)>,
+}
+
+/// Blocks a shard remembers as used once; past it, it forgets them all.
+const USED_PER_SHARD: usize = 1 << 16;
+
+/// Whether the block starting at byte `block` of `dictionary` was looked up
+/// before (and not kept); remembers it otherwise.
+pub(crate) fn used_before(dictionary: u64, block: usize) -> bool {
+    let mut shard = shard_of(dictionary, block).lock().unwrap();
+    if shard.used.remove(&(dictionary, block)) {
+        return true;
+    }
+    if shard.used.len() >= USED_PER_SHARD {
+        shard.used.clear();
+    }
+    shard.used.insert((dictionary, block));
+    false
 }
 
 fn shards() -> &'static [Mutex<Shard>; SHARDS] {
@@ -236,6 +258,13 @@ mod tests {
         };
         set_block_cache_bytes(0);
         let uncached = answers(&dict);
+        // A block is kept on its second use, not its first.
+        set_block_cache_bytes(64 << 20);
+        assert_eq!(dict.get("k0000300").unwrap(), Some(700));
+        assert_eq!(block_cache_used_bytes(), 0, "kept on first use");
+        assert_eq!(dict.get("k0000303").unwrap(), Some(707));
+        assert!(block_cache_used_bytes() > 0, "not kept on second use");
+        set_block_cache_bytes(0);
         assert!(uncached.0.iter().filter(|a| a.0.is_some()).count() > 1000);
         for budget in [64 << 20, 64 << 10] {
             set_block_cache_bytes(budget);
