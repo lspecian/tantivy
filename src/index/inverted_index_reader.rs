@@ -5,6 +5,8 @@ use common::json_path_writer::JSON_END_OF_PATH;
 use common::BitSet;
 use common::{BinarySerializable, ByteCount};
 #[cfg(feature = "quickwit")]
+use futures_util::future::LocalBoxFuture;
+#[cfg(feature = "quickwit")]
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 #[cfg(feature = "quickwit")]
 use itertools::Itertools;
@@ -489,6 +491,72 @@ impl InvertedIndexReader {
         )
         .await?;
         Ok(postings_found)
+    }
+
+    /// Fetches what streaming `automaton` over the keys in `ge..lt` reads,
+    /// waiting for it with `block_on`: the dictionary blocks it can reach
+    /// (holes under `MERGE_HOLES_UNDER_BYTES` fetched with them), then the
+    /// postings of the terms it matches, several reads at once. A synchronous
+    /// walk afterwards (`AutomatonWeight::scorer`) finds them in the
+    /// directory's cache instead of waiting for each block in turn.
+    ///
+    /// The pass over the dictionary that finds the postings runs here,
+    /// between the two waits, not inside `block_on`: a block evicted from the
+    /// cache in between is then read synchronously, which an executor cannot
+    /// do from inside another.
+    pub fn warm_postings_automaton_between<A>(
+        &self,
+        automaton: &A,
+        ge: Option<&[u8]>,
+        lt: Option<&[u8]>,
+        block_on: &dyn Fn(LocalBoxFuture<'_, io::Result<()>>) -> io::Result<()>,
+    ) -> io::Result<()>
+    where
+        A: Automaton,
+        A::State: Clone,
+    {
+        let bounded = || {
+            let mut builder = self.termdict.search(automaton).without_keys();
+            if let Some(ge) = ge {
+                builder = builder.ge(ge);
+            }
+            if let Some(lt) = lt {
+                builder = builder.lt(lt);
+            }
+            builder
+        };
+        block_on(
+            async {
+                drop(
+                    bounded()
+                        .into_stream_async_merging_holes(MERGE_HOLES_UNDER_BYTES)
+                        .await?,
+                );
+                Ok(())
+            }
+            .boxed_local(),
+        )?;
+        let mut stream = bounded().into_stream()?;
+        let ranges = std::iter::from_fn(move || {
+            stream
+                .next_without_key()
+                .map(|info| info.postings_range.clone())
+        })
+        .coalesce(|a, b| {
+            if a.end + MERGE_HOLES_UNDER_BYTES >= b.start {
+                Ok(a.start..b.end)
+            } else {
+                Err((a, b))
+            }
+        })
+        .collect::<Vec<_>>();
+        block_on(
+            futures_util::stream::iter(ranges)
+                .map(|range| self.postings_file_slice.read_bytes_slice_async(range))
+                .buffer_unordered(32)
+                .try_for_each(|_| async { Ok(()) })
+                .boxed_local(),
+        )
     }
 
     /// Warms postings for one automaton and returns a bitset of matching document IDs.

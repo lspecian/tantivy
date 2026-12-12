@@ -67,6 +67,27 @@ where
         term_stream_builder.into_stream()
     }
 
+    /// Fetches what [`Weight::scorer`] reads from `inverted_index` (this
+    /// weight's field in one segment), waiting for the fetches with
+    /// `block_on`: the dictionary blocks the automaton can reach and the
+    /// matching terms' postings
+    /// ([`InvertedIndexReader::warm_postings_automaton_between`]). Over a
+    /// directory read by range, the scorer then waits for none of them.
+    #[cfg(feature = "quickwit")]
+    pub fn warm(
+        &self,
+        inverted_index: &crate::InvertedIndexReader,
+        block_on: &dyn Fn(futures_util::future::LocalBoxFuture<'_, io::Result<()>>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let end = self.json_path_bytes.as_deref().and_then(prefix_end);
+        inverted_index.warm_postings_automaton_between(
+            &*self.automaton,
+            self.json_path_bytes.as_deref(),
+            end.as_deref(),
+            block_on,
+        )
+    }
+
     /// Returns the term infos that match the automaton
     pub fn get_match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         let inverted_index = reader.inverted_index(self.field)?;

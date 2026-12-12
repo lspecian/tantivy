@@ -179,7 +179,9 @@ impl FuzzyTermQuery {
         Ok(DfaWrapper(automaton))
     }
 
-    fn specialized_weight(&self) -> crate::Result<AutomatonWeight<DfaWrapper>> {
+    /// The weight this query runs, an [`AutomatonWeight`] over [`Self::automaton`]
+    /// (e.g. to warm it, [`AutomatonWeight::warm`]).
+    pub fn specialized_weight(&self) -> crate::Result<AutomatonWeight<DfaWrapper>> {
         let automaton = self.automaton()?;
         if let Some((json_path_bytes, _)) = self.term.value().as_json() {
             Ok(AutomatonWeight::new_for_json_path(
