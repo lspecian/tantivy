@@ -725,6 +725,34 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         self.sstable_slice.read_bytes_async().await?;
         Ok(())
     }
+
+    /// Fetches the blocks of `key_range` that `automaton` can match, as a
+    /// stream over them reads them, holes under `merge_holes_under_bytes`
+    /// fetched with them, up to `concurrency` reads at once. Unlike
+    /// [`StreamerBuilder::into_stream_async_merging_holes`] it keeps nothing
+    /// (a caching directory below is expected to) and does not wait for one
+    /// read before the next few.
+    pub async fn warm_blocks_for_automaton(
+        &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
+        merge_holes_under_bytes: usize,
+        concurrency: usize,
+    ) -> io::Result<()> {
+        if automaton.will_always_match(&automaton.start()) {
+            self.file_slice_for_range(key_range, None).read_bytes_async().await?;
+            return Ok(());
+        }
+        stream::iter(self.get_block_iterator_for_range_and_automaton(
+            key_range,
+            automaton,
+            merge_holes_under_bytes,
+        ))
+        .map(|block_addr| self.sstable_slice.read_bytes_slice_async(block_addr.byte_range))
+        .buffer_unordered(concurrency.max(1))
+        .try_for_each(|_| async { Ok(()) })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -1239,5 +1267,99 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 3); // 0FFFF, 1FFFF, 2FFFF — the dictionary stops below 3FFFF
+    }
+
+    /// Records every read, synchronous or not.
+    #[derive(Debug)]
+    struct RecordingHandle {
+        bytes: OwnedBytes,
+        reads: Mutex<Vec<Range<usize>>>,
+    }
+
+    impl common::HasLen for RecordingHandle {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl common::file_slice::FileHandle for RecordingHandle {
+        fn read_bytes(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
+            self.reads.lock().unwrap().push(range.clone());
+            Ok(self.bytes.slice(range))
+        }
+
+        async fn read_bytes_async(&self, range: Range<usize>) -> std::io::Result<OwnedBytes> {
+            self.read_bytes(range)
+        }
+    }
+
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("reads of this handle are never pending"),
+        }
+    }
+
+    #[test]
+    fn warm_blocks_for_automaton_fetches_what_the_walk_reads_and_little_else() {
+        let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new()).unwrap();
+        for elem in 0..0x3ffff {
+            builder.insert(format!("{elem:05X}").into_bytes(), &elem).unwrap();
+        }
+        let handle = Arc::new(RecordingHandle {
+            bytes: OwnedBytes::new(builder.finish().unwrap()),
+            reads: Mutex::new(Vec::new()),
+        });
+        let dict = Dictionary::<MonotonicU64SSTable>::open(common::file_slice::FileSlice::new(
+            handle.clone(),
+        ))
+        .unwrap();
+        let size = common::HasLen::len(&dict.sstable_slice);
+        let take = || std::mem::take(&mut *handle.reads.lock().unwrap());
+        let bytes = |reads: &[Range<usize>]| reads.iter().map(|r| r.len()).sum::<usize>();
+        take();
+
+        // Three matches far apart: the walk reads three blocks.
+        let pattern = tantivy_fst::Regex::new("[0-3]FFFF").unwrap();
+        ready(dict.warm_blocks_for_automaton(.., &pattern, 0, 8)).unwrap();
+        let warmed = take();
+        let mut stream = dict.search(&pattern).into_stream().unwrap();
+        while stream.advance() {}
+        drop(stream);
+        let walked = take();
+        assert!(!walked.is_empty());
+        for read in &walked {
+            assert!(
+                warmed.iter().any(|w| w.start <= read.start && read.end <= w.end),
+                "the walk read {read:?}, which the warm-up did not fetch ({warmed:?})"
+            );
+        }
+        assert!(bytes(&warmed) * 20 < size, "warmed {} of {size} bytes", bytes(&warmed));
+
+        // Holes as large as the dictionary: one read spanning the matches.
+        ready(dict.warm_blocks_for_automaton(.., &pattern, size, 8)).unwrap();
+        let spanning = take();
+        assert_eq!(spanning.len(), 1);
+        assert!(bytes(&spanning) * 2 > size);
+
+        // A key range leaves out the blocks outside it (the walk reads the blocks at its
+        // edges too).
+        ready(dict.warm_blocks_for_automaton(
+            (Bound::Included(&b"1"[..]), Bound::Excluded(&b"2"[..])),
+            &pattern,
+            0,
+            8,
+        ))
+        .unwrap();
+        let ranged = take();
+        assert!(ranged.len() < warmed.len(), "{ranged:?} of {warmed:?}");
+        assert!(ranged.iter().all(|r| warmed.contains(r)), "{ranged:?} of {warmed:?}");
+
+        // An automaton matching everything fetches the range at once.
+        ready(dict.warm_blocks_for_automaton(.., &tantivy_fst::automaton::AlwaysMatch, 0, 8))
+            .unwrap();
+        assert_eq!(bytes(&take()), size);
     }
 }

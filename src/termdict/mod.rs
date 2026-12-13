@@ -170,6 +170,22 @@ impl TermDictionary {
     }
 
     #[cfg(feature = "quickwit")]
+    /// Fetches the dictionary blocks in `key_range` that `automaton` can
+    /// match, holes under `merge_holes_under_bytes` with them, `concurrency`
+    /// reads at once (`sstable::Dictionary::warm_blocks_for_automaton`).
+    pub async fn warm_blocks_for_automaton(
+        &self,
+        key_range: impl std::ops::RangeBounds<[u8]>,
+        automaton: &impl Automaton,
+        merge_holes_under_bytes: usize,
+        concurrency: usize,
+    ) -> io::Result<()> {
+        self.0
+            .warm_blocks_for_automaton(key_range, automaton, merge_holes_under_bytes, concurrency)
+            .await
+    }
+
+    #[cfg(feature = "quickwit")]
     /// Returns a file slice covering a set of sstable blocks
     /// that includes the key range passed in arguments.
     pub fn file_slice_for_range(

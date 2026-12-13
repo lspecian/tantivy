@@ -26,6 +26,19 @@ use crate::Executor;
 const MERGE_HOLES_UNDER_BYTES: usize = (80 * 1024 * 1024 * 50) / 1000;
 
 #[cfg(feature = "quickwit")]
+/// Holes between the dictionary blocks an automaton can reach that are
+/// fetched with them. A fuzzy or regexp walk reaches runs of blocks a few
+/// hundred KB apart (fuzzy distance 2 on a 62M-record log archive: 947 of
+/// 56K blocks, 2.5 MB, in runs of ~250 KB about 500 KB apart), so merging
+/// holes up to `MERGE_HOLES_UNDER_BYTES` fetched its whole 146 MB section;
+/// under 256 KB it fetches 55 MB in 226 reads.
+const MERGE_DICTIONARY_HOLES_UNDER_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "quickwit")]
+/// Reads a warm-up has in flight at once.
+const WARM_CONCURRENT_READS: usize = 32;
+
+#[cfg(feature = "quickwit")]
 fn send_coalesced_posting_ranges(
     posting_ranges: impl Iterator<Item = std::ops::Range<usize>>,
     sender: futures_channel::mpsc::UnboundedSender<std::ops::Range<usize>>,
@@ -495,8 +508,8 @@ impl InvertedIndexReader {
 
     /// Fetches what streaming `automaton` over the keys in `ge..lt` reads,
     /// waiting for it with `block_on`: the dictionary blocks it can reach
-    /// (holes under `MERGE_HOLES_UNDER_BYTES` fetched with them), then the
-    /// postings of the terms it matches, several reads at once. A synchronous
+    /// (holes under `MERGE_DICTIONARY_HOLES_UNDER_BYTES` fetched with them),
+    /// then the postings of the terms it matches, several reads at once. A synchronous
     /// walk afterwards (`AutomatonWeight::scorer`) finds them in the
     /// directory's cache instead of waiting for each block in turn.
     ///
@@ -525,16 +538,19 @@ impl InvertedIndexReader {
             }
             builder
         };
+        let range = (
+            ge.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included),
+            lt.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+        );
         block_on(
-            async {
-                drop(
-                    bounded()
-                        .into_stream_async_merging_holes(MERGE_HOLES_UNDER_BYTES)
-                        .await?,
-                );
-                Ok(())
-            }
-            .boxed_local(),
+            self.termdict
+                .warm_blocks_for_automaton(
+                    range,
+                    automaton,
+                    MERGE_DICTIONARY_HOLES_UNDER_BYTES,
+                    WARM_CONCURRENT_READS,
+                )
+                .boxed_local(),
         )?;
         let mut stream = bounded().into_stream()?;
         let ranges = std::iter::from_fn(move || {
@@ -553,7 +569,7 @@ impl InvertedIndexReader {
         block_on(
             futures_util::stream::iter(ranges)
                 .map(|range| self.postings_file_slice.read_bytes_slice_async(range))
-                .buffer_unordered(32)
+                .buffer_unordered(WARM_CONCURRENT_READS)
                 .try_for_each(|_| async { Ok(()) })
                 .boxed_local(),
         )
