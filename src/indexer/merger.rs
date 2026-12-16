@@ -1255,6 +1255,46 @@ mod tests {
         Ok(())
     }
 
+    /// chronik: merging segments with deletes keeps the exact token total of
+    /// the alive documents, long ones (whose fieldnorms are rounded) included.
+    #[test]
+    fn test_merge_with_deletes_counts_alive_tokens_exactly() -> crate::Result<()> {
+        let mut schema_builder = schema::Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let id = schema_builder.add_u64_field("id", INDEXED);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut expected = 0u64;
+        {
+            let mut index_writer: IndexWriter = index.writer_for_tests()?;
+            for i in 0..300u64 {
+                let len = 40 + (i * 7) % 113;
+                let words: Vec<String> = (0..len).map(|w| format!("w{}", (i + w) % 50)).collect();
+                let mut doc = TantivyDocument::default();
+                doc.add_text(text, words.join(" "));
+                doc.add_u64(id, i);
+                index_writer.add_document(doc)?;
+                if i % 3 != 0 {
+                    expected += len;
+                }
+                if i % 100 == 99 {
+                    index_writer.commit()?;
+                }
+            }
+            for i in (0..300u64).step_by(3) {
+                index_writer.delete_term(Term::from_field_u64(id, i));
+            }
+            index_writer.commit()?;
+            let segment_ids = index.searchable_segment_ids()?;
+            index_writer.merge(&segment_ids).wait()?;
+            index_writer.wait_merging_threads()?;
+        }
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let total = searcher.segment_reader(0).inverted_index(text)?.total_num_tokens();
+        assert_eq!(total, expected);
+        Ok(())
+    }
+
     #[test]
     fn test_merge_multivalued_int_fields_all_deleted() -> crate::Result<()> {
         let mut schema_builder = schema::Schema::builder();

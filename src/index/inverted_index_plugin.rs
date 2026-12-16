@@ -17,7 +17,7 @@ use measure_time::debug_time;
 use tokenizer_api::BoxTokenStream;
 
 use crate::directory::{CompositeFile, Directory};
-use crate::docset::DocSet;
+use crate::docset::{DocSet, TERMINATED};
 use crate::error::DataCorruption;
 use crate::fieldnorm::{FieldNormReader, FieldNormReaders, FieldNormsSerializer, FieldNormsWriter};
 use crate::index::{Segment, SegmentComponent, SegmentReader};
@@ -31,7 +31,7 @@ use crate::postings::{
     SegmentPostings,
 };
 use crate::schema::document::{Document, Value};
-use crate::schema::{Field, FieldType, Schema, DATE_TIME_PRECISION_INDEXED};
+use crate::schema::{Field, FieldType, IndexRecordOption, Schema, DATE_TIME_PRECISION_INDEXED};
 use crate::space_usage::{ComponentSpaceUsage, FIELDNORMS, POSITIONS, POSTINGS, TERMDICT};
 use crate::termdict::{TermMerger, TermOrdinal};
 use crate::tokenizer::{FacetTokenizer, PreTokenizedStream, TextAnalyzer, Tokenizer};
@@ -509,6 +509,35 @@ fn estimate_total_num_tokens_in_single_segment(
 ) -> crate::Result<u64> {
     if !reader.has_deletes() {
         return Ok(reader.inverted_index(field)?.total_num_tokens());
+    }
+    // chronik: a field with term frequencies counts its alive documents'
+    // tokens exactly. The estimates below round long fields' lengths (or scale
+    // by the share of alive documents), so a segment merged out of segments
+    // with deletes held a different total than one indexed from the same
+    // documents, and BM25 scored their documents differently.
+    let record_option = reader
+        .schema()
+        .get_field_entry(field)
+        .field_type()
+        .get_index_record_option();
+    if let (Some(option), Some(alive_bitset)) = (record_option, reader.alive_bitset()) {
+        if option.has_freq() {
+            let inverted_index = reader.inverted_index(field)?;
+            let mut total_num_tokens = 0u64;
+            let mut stream = inverted_index.terms().stream()?;
+            while stream.advance() {
+                let mut postings = inverted_index
+                    .read_postings_from_terminfo(stream.value(), IndexRecordOption::WithFreqs)?;
+                let mut doc = postings.doc();
+                while doc != TERMINATED {
+                    if alive_bitset.is_alive(doc) {
+                        total_num_tokens += u64::from(postings.term_freq());
+                    }
+                    doc = postings.advance();
+                }
+            }
+            return Ok(total_num_tokens);
+        }
     }
     if let Some(fieldnorm_reader) = reader.fieldnorms_readers().get_field(field)? {
         let mut count: [usize; 256] = [0; 256];
